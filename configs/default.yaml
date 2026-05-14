@@ -1,0 +1,67 @@
+# Default training config for neighbour-pairwise GumNet registration on sub_I45 Broca's area.
+# Run from the repo root:
+#   python -m training.train --config configs/default.yaml
+#
+# Overrides at the CLI:
+#   python -m training.train --config configs/default.yaml --override training.epochs=10 model.variant=gumnet_mp
+
+model:
+  variant: gumnet              # one of: gumnet | gumnet_mp | gumnet_ap
+  in_channels: 4               # must equal len(data.channels)
+  grid_size: 8                 # control-point grid for the non-linear head
+
+data:
+  root: data/sub_I45/brocas_area
+  # Channels list order is preserved end-to-end (first conv weights, loss weighting,
+  # warped TIFF directory names). Keep it stable across runs you want to compare.
+  channels:
+    - name: NeuN
+      dir: NeuN_downsampled
+      pattern: "sub-I45_ses-SPIM_sample-BrocaAreaS{:02d}_stain-NeuN_SPIM_mip.ome.tiff"
+      normalize: percentile
+    - name: Calretinin
+      dir: Calretinin_downsampled
+      pattern: "sub-I45_ses-SPIM_sample-BrocaAreaS{:02d}_stain-Calretinin_SPIM_mip.ome.tiff"
+      normalize: percentile
+    - name: Somatostatin
+      dir: Somatostatin_downsampled
+      pattern: "sub-I45_ses-SPIM_sample-BrocaAreaS{:02d}_stain-Somatostatin_SPIM_mip.ome.tiff"
+      normalize: percentile
+    - name: segmentation
+      dir: segmentation_prediction_downsampled
+      pattern: "I45_S{:02d}_layers.tiff"
+      normalize: label
+      num_labels: 7             # cortical layers 0..6
+  slice_start: 3
+  slice_end: 46
+  cache_path: data/.cache/sub_I45_brocas_192.pt   # auto-built on first run; delete to rebuild
+
+preprocessing:
+  network_resolution: 192       # GumNet's expected input HxW
+  pad_value: 0.0                # black-pad shorter dim equally on both sides for square
+  percentile_clip: 99.5         # per-image robust max for `normalize: percentile`
+
+loss:
+  type: non_linear_alignment    # non_linear_alignment | soft_dice | pearson | composite
+  lambda_reg: 0.1               # grid-smoothness weight (non_linear_alignment only)
+  channel_weights: [1.0, 1.0, 1.0, 1.0]   # order matches data.channels
+  composite:                    # only used when loss.type=composite
+    dice_weight: 1.0
+    pearson_weight: 0.5
+    smoothness_weight: 0.1
+
+training:
+  epochs: 200
+  optimizer: adam               # adam | sgd
+  learning_rate: 1.0e-4
+  weight_decay: 0.0
+  pair_direction: unidirectional   # unidirectional (S03->S46) | bidirectional (both ways)
+  pair_batch_size: null            # null = one forward over all pairs; int = grad-accum chunks
+  device: cuda                     # 'cpu' is auto-selected if cuda is unavailable
+  seed: 42
+
+logging:
+  output_dir: outputs/run_001
+  log_every: 1                  # epochs
+  checkpoint_every: 25          # epochs; 0 to disable
+  save_warped_full_res_every: 50  # epochs; 0 to disable. Expensive — writes ~176 TIFFs/run.
