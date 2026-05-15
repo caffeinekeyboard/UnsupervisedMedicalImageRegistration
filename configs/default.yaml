@@ -6,9 +6,13 @@
 #   python -m training.train --config configs/default.yaml --override training.epochs=10 model.variant=gumnet_mp
 
 model:
-  variant: gumnet              # one of: gumnet | gumnet_mp | gumnet_ap
+  variant: gumnet              # feature extractor: gumnet (DCT) | gumnet_mp | gumnet_ap
   in_channels: 4               # must equal len(data.channels)
-  grid_size: 8                 # control-point grid for the non-linear head
+  grid_size: 8                 # control-point grid for the non-linear head (ignored for rigid/affine)
+  alignment: non_linear        # alignment head: non_linear | rigid | affine
+                               #   - non_linear: predicts a (grid_size x grid_size) control-point displacement field
+                               #   - rigid:      predicts (theta, tx, ty) -> 2x3 rigid matrix
+                               #   - affine:     predicts a full 6-parameter 2x3 affine matrix (delta from identity)
 
 data:
   root: data/sub_I45/brocas_area
@@ -42,10 +46,18 @@ preprocessing:
   percentile_clip: 99.5         # per-image robust max for `normalize: percentile`
 
 loss:
-  type: non_linear_alignment    # non_linear_alignment | soft_dice | pearson | composite
-  lambda_reg: 0.1               # grid-smoothness weight (non_linear_alignment only)
+  # Allowed types per alignment head:
+  #   non_linear -> non_linear_alignment | soft_dice | pearson | composite
+  #   rigid      -> rigid_alignment      | soft_dice | pearson
+  #   affine     -> affine_alignment     | soft_dice | pearson
+  type: non_linear_alignment
+  lambda_reg: 0.1               # grid-smoothness weight (non_linear_alignment) /
+                                # identity-deviation weight (affine_alignment) /
+                                # fallback for lambda_rot, lambda_trans (rigid_alignment)
+  lambda_rot: null              # rigid only: rotation-regularizer weight (defaults to lambda_reg if null)
+  lambda_trans: null            # rigid only: translation-regularizer weight (defaults to lambda_reg if null)
   channel_weights: [1.0, 1.0, 1.0, 1.0]   # order matches data.channels
-  composite:                    # only used when loss.type=composite
+  composite:                    # only used when loss.type=composite (non_linear head only)
     dice_weight: 1.0
     pearson_weight: 0.5
     smoothness_weight: 0.1
@@ -60,8 +72,17 @@ training:
   device: cuda                     # 'cpu' is auto-selected if cuda is unavailable
   seed: 42
 
+scheduler:
+  # Reduce LR when the epoch loss stops improving.
+  type: plateau                 # plateau | none  (none = fixed LR)
+  factor: 0.5                   # new_lr = factor * old_lr on trigger
+  patience: 20                  # epochs of stagnation before reducing
+  min_lr: 1.0e-7                # don't reduce below this
+  threshold: 1.0e-4             # relative improvement required to count as "improving"
+  cooldown: 0                   # epochs to wait after a reduction before tracking again
+
 logging:
   output_dir: outputs/run_001
   log_every: 1                  # epochs
-  checkpoint_every: 25          # epochs; 0 to disable
-  save_warped_full_res_every: 50  # epochs; 0 to disable. Expensive — writes ~176 TIFFs/run.
+  checkpoint_every: 100          # epochs; 0 to disable
+  save_warped_full_res_every: 100  # epochs; 0 to disable. Expensive — writes ~176 TIFFs/run.

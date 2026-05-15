@@ -2,65 +2,70 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
 class GumNetSpatialAlignment(nn.Module):
     """
-    Core 2D Transformation Regression and Spatial Warping Module for the GumNet architecture.
+    Full 2D Affine (6-parameter) Transformation Regression and Spatial Warping Module
+    for the GumNet architecture.
+
+    Unlike `GumNetRigidAlignment` (which only allows rotation + translation), this head
+    predicts the full 2x3 affine matrix and can therefore represent scaling and shearing
+    in addition to rotation and translation.
+
+    The 6 outputs of the regression head are interpreted as an *additive offset from the
+    identity matrix*. With the final FC initialized to zero (weight and bias), the offset
+    starts at zero and the network outputs the identity transform at the first step. This
+    parametrization avoids any need for sigmoid-bounding while still giving a clean
+    identity initialization.
 
     Args:
-        input_dim (int, optional): Total number of features after concatenating 
-            both bidirectional correlation vectors. Defaults to 8192 (expected 
-            for two 4096-dimensional correlation vectors).
+        input_dim (int, optional): Total number of features after concatenating both
+            bidirectional correlation vectors. Defaults to 8192 (two 4096-dim vectors).
 
     Shape:
-        - Input 1 (c_ab): `(B, D)` where `B` is the batch size and `D` is the dimension of a single correlation vector (e.g., 4096).
-        - Input 2 (c_ba): `(B, D)` matching `c_ab`.
-        - Input 3 (source_image): `(B, C, H, W)` where `C` is channels, `H` is height, `W` is width.
-        - Output 1 (warped_image): `(B, C, H, W)` representing the spatially aligned source image.
-        - Output 2 (affine_matrix): `(B, 2, 3)` representing the predicted 2D affine transformation.
+        - Input 1 (c_ab): `(B, D)` correlation vector A->B.
+        - Input 2 (c_ba): `(B, D)` correlation vector B->A.
+        - Input 3 (source_image): `(B, C, H, W)`.
+        - Output 1 (warped_image): `(B, C, H, W)`.
+        - Output 2 (affine_matrix): `(B, 2, 3)`.
 
     Architectural Flow & Tensor Dimensions:
         - Inputs:
             - c_ab:                 (B, 4096)
             - c_ba:                 (B, 4096)
-            - source_image:         (B, 1, 192, 192)
-        - Concatenation:            (B, 8192)  | torch.cat([c_ab, c_ba], dim=1)
+            - source_image:         (B, C, 192, 192)
+        - Concatenation:            (B, 8192)
         - Block 1 (Thinking):
             - Linear + ReLU:        (B, 2000)
         - Block 2 (Thinking):
             - Linear + ReLU:        (B, 2000)
-        - Block 3 (Decision Maker):
-            - Linear + Sigmoid:     (B, 3)     | Range: [0, 1]
-        - Geometric Scaling:
-            - Theta (Rotation):     [-pi, pi] radians
-            - Tx, Ty (Translation): [-1.0, 1.0] normalized coordinates
-        - Affine Matrix Generation: (B, 2, 3)  | Identity initialized at Epoch 0
-        - Spatial Transformer:      (B, 1, 192, 192) | Bilinear grid sampling
+        - Block 3 (Delta Predictor):
+            - Linear (raw):         (B, 6)    | Additive offset from identity
+        - Reshape:                  (B, 2, 3)
+        - Affine Matrix:            (B, 2, 3) = identity + delta
+        - Spatial Transformer:      (B, C, H, W) | Bilinear grid sampling
 
     Examples:
-        >>> regressor = TransformationRegressor2D(input_dim=8192)
-        >>> c_ab = torch.randn(8, 4096) # Correlation of A to B
-        >>> c_ba = torch.randn(8, 4096) # Correlation of B to A
-        >>> image_a = torch.randn(8, 1, 192, 192) # Source fingerprint
-        >>> warped_image, affine_matrix = regressor(c_ab, c_ba, image_a)
-        >>> print(warped_image.shape)
-        torch.Size([8, 1, 192, 192])
-        >>> print(affine_matrix.shape)
-        torch.Size([8, 2, 3])
+        >>> regressor = GumNetSpatialAlignment(input_dim=8192)
+        >>> c_ab = torch.randn(8, 4096)
+        >>> c_ba = torch.randn(8, 4096)
+        >>> image = torch.randn(8, 1, 192, 192)
+        >>> warped, affine_matrix = regressor(c_ab, c_ba, image)
+        >>> warped.shape, affine_matrix.shape
+        (torch.Size([8, 1, 192, 192]), torch.Size([8, 2, 3]))
     """
     def __init__(self, input_dim=8192):
         super(GumNetSpatialAlignment, self).__init__()
-        
-        # Fully Connected Layer 1: [B, 8192] -> [B, 2000]
+
         self.fc1 = nn.Linear(input_dim, 2000)
-        
-        # Fully Connected Layer 2: [B, 2000] -> [B, 2000]
         self.fc2 = nn.Linear(2000, 2000)
-        
-        # Fully Connected Layer 3: [B, 2000] -> [B, 3]
-        self.fc_out = nn.Linear(2000, 3)
-        
-        # Initialize the final regressor head to predict identity transformation.
+        self.fc_out = nn.Linear(2000, 6)
+
+        # Zero-init the head so the predicted delta is 0 -> matrix = identity.
         self._initialize_identity()
+
+        identity = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        self.register_buffer("identity_matrix", identity)
 
     def _initialize_identity(self):
         nn.init.zeros_(self.fc_out.weight)
@@ -68,51 +73,31 @@ class GumNetSpatialAlignment(nn.Module):
 
     def forward(self, c_ab, c_ba, source_image):
         """
-        Forward pass to predict the affine transformation parameters and warp the source image.
-        
+        Forward pass to predict the affine transformation and warp the source image.
+
         Args:
             c_ab (torch.Tensor): Correlation features from branch A to B, shape (B, 4096).
             c_ba (torch.Tensor): Correlation features from branch B to A, shape (B, 4096).
-            source_image (torch.Tensor): The fingerprint impression to be warped, shape (B, Channels, H, W).
-            
+            source_image (torch.Tensor): The impression to be warped, shape (B, C, H, W).
+
         Returns:
-            warped_image (torch.Tensor): The spatially aligned impression, shape (B, Channels, H, W).
-            affine_matrix (torch.Tensor): The predicted affine transformation parameters, shape (B, 2, 3).
+            warped_image (torch.Tensor): The affinely aligned impression, shape (B, C, H, W).
+            affine_matrix (torch.Tensor): The predicted 2x3 affine matrix, shape (B, 2, 3).
         """
-        
-        # Concatenate correlation features
-        c = torch.cat([c_ab, c_ba], dim=1)     # [B, 8192]
-        
-        # Multilayer Perceptron 
+        c = torch.cat([c_ab, c_ba], dim=1)
         c = F.relu(self.fc1(c))
-        c = F.relu(self.fc2(c))                # [B, 2000]
-        
-        # Final Regressor Head
-        params = torch.sigmoid(self.fc_out(c)) # [B, 3] -> (theta, tx, ty) normalized to [0, 1]
-        
-        # Convert normalized parameters to actual transformation values
-        theta = params[:, 0] * 2 * torch.pi - torch.pi
-        tx = params[:, 1] * 2.0 - 1.0
-        ty = params[:, 2] * 2.0 - 1.0
-        cos_t = torch.cos(theta)
-        sin_t = torch.sin(theta)
-        B = c.size(0)
-        
-        # Construct the affine transformation matrix.
-        affine_matrix = torch.zeros(B, 2, 3, device=c.device)
-        
-        # Row 1: [cos(theta), -sin(theta), tx]
-        affine_matrix[:, 0, 0] = cos_t
-        affine_matrix[:, 0, 1] = -sin_t
-        affine_matrix[:, 0, 2] = tx
-        
-        # Row 2: [sin(theta), cos(theta), ty]
-        affine_matrix[:, 1, 0] = sin_t
-        affine_matrix[:, 1, 1] = cos_t
-        affine_matrix[:, 1, 2] = ty
-        
-        # Apply Spatial Transformer
+        c = F.relu(self.fc2(c))
+
+        delta = self.fc_out(c).view(-1, 2, 3)
+        affine_matrix = self.identity_matrix.unsqueeze(0) + delta   # (B, 2, 3)
+
         grid = F.affine_grid(affine_matrix, source_image.size(), align_corners=False)
-        warped_image = F.grid_sample(source_image, grid, mode='bilinear', padding_mode='border', align_corners=False)
-        
+        warped_image = F.grid_sample(
+            source_image,
+            grid,
+            mode='bilinear',
+            padding_mode='border',
+            align_corners=False,
+        )
+
         return warped_image, affine_matrix

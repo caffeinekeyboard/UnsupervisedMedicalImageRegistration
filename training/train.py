@@ -24,7 +24,7 @@ from training.config import Config, load_config
 from training.dataset import SliceStack
 from training.loss_factory import build_loss
 from training.model_factory import build_model
-from training.warp import apply_warp_at_resolution
+from training.warp import apply_transform_at_resolution
 
 
 def _set_seed(seed: int) -> None:
@@ -52,6 +52,29 @@ def _build_optimizer(model: torch.nn.Module, cfg: Config) -> torch.optim.Optimiz
     raise ValueError(cfg.training.optimizer)
 
 
+def _build_scheduler(optimizer: torch.optim.Optimizer, cfg: Config):
+    """Build the LR scheduler. Returns None when scheduler.type == 'none'."""
+    sched_cfg = cfg.scheduler
+    if sched_cfg.type == "none":
+        return None
+    if sched_cfg.type == "plateau":
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode="min",
+            factor=sched_cfg.factor,
+            patience=sched_cfg.patience,
+            threshold=sched_cfg.threshold,
+            threshold_mode="rel",
+            cooldown=sched_cfg.cooldown,
+            min_lr=sched_cfg.min_lr,
+        )
+    raise ValueError(f"unknown scheduler type: {sched_cfg.type}")
+
+
+def _current_lr(optimizer: torch.optim.Optimizer) -> float:
+    return float(optimizer.param_groups[0]["lr"])
+
+
 def _write_config_snapshot(cfg_path: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(cfg_path, dst)
@@ -70,9 +93,9 @@ def _open_csv_logger(path: Path, fieldnames: list[str]):
 def _forward_and_loss(
     model, loss_fn, templates_chunk, impressions_chunk
 ) -> tuple[torch.Tensor, dict, torch.Tensor]:
-    warped, control_points = model(templates_chunk, impressions_chunk)
-    out = loss_fn(warped, templates_chunk, control_points)
-    return out["total"], out, control_points
+    warped, transform_params = model(templates_chunk, impressions_chunk)
+    out = loss_fn(warped, templates_chunk, transform_params)
+    return out["total"], out, transform_params
 
 
 def _epoch_step(
@@ -122,24 +145,28 @@ def _save_full_resolution_warps(
     out_root: Path,
 ) -> None:
     """Predict the warp at network scale, then apply it to the original-resolution
-    impression for each pair in unidirectional order, and save per-channel TIFFs."""
+    impression for each pair in unidirectional order, and save per-channel TIFFs.
+
+    Dispatches between control-point and affine warps automatically based on the
+    shape of the alignment head's output.
+    """
     model.eval()
     device = next(model.parameters()).device
 
-    # Predict all control points in one forward pass (matches training behaviour).
+    # Predict all transforms in one forward pass (matches training behaviour).
     templates, impressions, meta = dataset.build_pair_batches("unidirectional")
     templates = templates.to(device)
     impressions = impressions.to(device)
-    _, control_points_all = model(templates, impressions)
-    control_points_all = control_points_all.cpu()
+    _, transform_params_all = model(templates, impressions)
+    transform_params_all = transform_params_all.cpu()
 
     for idx, (t_id, i_id) in enumerate(tqdm(
         meta, desc=f"warp full-res epoch {epoch}", leave=False
     )):
         impression_orig = dataset.originals[idx + 1].unsqueeze(0)  # (1, C, S, S)
         s = dataset.square_sizes[idx + 1]
-        cp = control_points_all[idx : idx + 1]
-        warped = apply_warp_at_resolution(cp, impression_orig, out_size=(s, s))
+        params = transform_params_all[idx : idx + 1]
+        warped = apply_transform_at_resolution(params, impression_orig, out_size=(s, s))
         warped_np = warped[0].numpy()
         for c, ch in enumerate(cfg.data.channels):
             ch_dir = out_root / ch.name
@@ -191,14 +218,18 @@ def main() -> None:
     model = build_model(cfg).to(device)
     loss_fn = build_loss(cfg).to(device)
     optimizer = _build_optimizer(model, cfg)
+    scheduler = _build_scheduler(optimizer, cfg)
 
-    log_fieldnames = ["epoch", "total", "dice", "pearson", "reg"]
+    log_fieldnames = ["epoch", "lr", "total", "dice", "pearson", "reg", "rot", "trans"]
     log_path = out_root / "logs" / "training_log.csv"
     log_file, writer = _open_csv_logger(log_path, log_fieldnames)
 
     model.train()
     try:
         for epoch in tqdm(range(1, cfg.training.epochs + 1), desc="epoch"):
+            # LR used FOR this epoch's gradient step (captured before any scheduler step).
+            current_lr = _current_lr(optimizer)
+
             losses = _epoch_step(
                 model, loss_fn, optimizer, templates, impressions, cfg.training.pair_batch_size
             )
@@ -206,27 +237,28 @@ def main() -> None:
             if epoch % cfg.logging.log_every == 0:
                 row = {k: "" for k in log_fieldnames}
                 row["epoch"] = epoch
+                row["lr"] = f"{current_lr:.3e}"
                 for k, v in losses.items():
                     if k in row:
                         row[k] = f"{v:.6f}"
                 writer.writerow(row)
                 log_file.flush()
                 tqdm.write(
-                    f"epoch {epoch:4d} | "
+                    f"epoch {epoch:4d} | lr={current_lr:.2e} | "
                     + " ".join(f"{k}={v:.4f}" for k, v in losses.items())
                 )
 
             if cfg.logging.checkpoint_every and epoch % cfg.logging.checkpoint_every == 0:
                 ckpt_dir = out_root / "checkpoints"
                 ckpt_dir.mkdir(parents=True, exist_ok=True)
-                torch.save(
-                    {
-                        "epoch": epoch,
-                        "model": model.state_dict(),
-                        "optimizer": optimizer.state_dict(),
-                    },
-                    ckpt_dir / f"epoch_{epoch:04d}.pt",
-                )
+                ckpt_state = {
+                    "epoch": epoch,
+                    "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                }
+                if scheduler is not None:
+                    ckpt_state["scheduler"] = scheduler.state_dict()
+                torch.save(ckpt_state, ckpt_dir / f"epoch_{epoch:04d}.pt")
 
             if (
                 cfg.logging.save_warped_full_res_every
@@ -239,6 +271,15 @@ def main() -> None:
                     epoch,
                     out_root / "warped" / f"epoch_{epoch:04d}",
                 )
+
+            if scheduler is not None:
+                scheduler.step(losses["total"])
+                new_lr = _current_lr(optimizer)
+                if new_lr < current_lr:
+                    tqdm.write(
+                        f"[scheduler] LR reduced at epoch {epoch}: "
+                        f"{current_lr:.2e} -> {new_lr:.2e}"
+                    )
     finally:
         log_file.close()
 
@@ -259,10 +300,13 @@ def _config_to_dict(cfg: Config) -> dict:
         "loss": {
             "type": cfg.loss.type,
             "lambda_reg": cfg.loss.lambda_reg,
+            "lambda_rot": cfg.loss.lambda_rot,
+            "lambda_trans": cfg.loss.lambda_trans,
             "channel_weights": cfg.loss.channel_weights,
             "composite": vars(cfg.loss.composite),
         },
         "training": vars(cfg.training),
+        "scheduler": vars(cfg.scheduler),
         "logging": vars(cfg.logging),
     }
 

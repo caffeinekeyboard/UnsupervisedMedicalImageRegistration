@@ -21,6 +21,7 @@ class ModelCfg:
     variant: str = "gumnet"
     in_channels: int = 4
     grid_size: int = 4
+    alignment: str = "non_linear"   # non_linear | rigid | affine
 
 
 @dataclass
@@ -50,6 +51,10 @@ class CompositeWeightsCfg:
 class LossCfg:
     type: str = "non_linear_alignment"
     lambda_reg: float = 0.1
+    # Rigid-specific knobs (used only when loss.type == 'rigid_alignment'). They default
+    # to lambda_reg if left at None so single-knob tuning keeps working.
+    lambda_rot: Optional[float] = None
+    lambda_trans: Optional[float] = None
     channel_weights: list[float] = field(default_factory=lambda: [1.0, 1.0, 1.0, 1.0])
     composite: CompositeWeightsCfg = field(default_factory=CompositeWeightsCfg)
 
@@ -67,6 +72,16 @@ class TrainingCfg:
 
 
 @dataclass
+class SchedulerCfg:
+    type: str = "plateau"        # plateau | none
+    factor: float = 0.5          # multiply LR by this when triggered
+    patience: int = 20           # epochs of no improvement before reducing
+    min_lr: float = 1.0e-7       # floor; scheduler won't go below this
+    threshold: float = 1.0e-4    # relative improvement threshold ("rel" mode)
+    cooldown: int = 0            # epochs to wait after a reduction before resuming tracking
+
+
+@dataclass
 class LoggingCfg:
     output_dir: str = "outputs/run_001"
     log_every: int = 1
@@ -81,14 +96,35 @@ class Config:
     preprocessing: PreprocessingCfg
     loss: LossCfg
     training: TrainingCfg
+    scheduler: SchedulerCfg
     logging: LoggingCfg
 
 
 _VALID_VARIANTS = {"gumnet", "gumnet_mp", "gumnet_ap"}
-_VALID_LOSSES = {"non_linear_alignment", "soft_dice", "pearson", "composite"}
+_VALID_ALIGNMENTS = {"non_linear", "rigid", "affine"}
+_VALID_LOSSES = {
+    "non_linear_alignment",
+    "rigid_alignment",
+    "affine_alignment",
+    "soft_dice",
+    "pearson",
+    "composite",
+}
+# Which alignment heads each loss is meaningful for. Soft-dice and pearson are
+# transform-agnostic (they only inspect warped vs target) so they work with any head.
+# Alignment-specific losses must be paired with their matching head.
+_LOSS_TO_ALIGNMENTS: dict[str, set[str]] = {
+    "non_linear_alignment": {"non_linear"},
+    "rigid_alignment": {"rigid"},
+    "affine_alignment": {"affine"},
+    "composite": {"non_linear"},   # composite uses grid-smoothness — non-linear only
+    "soft_dice": {"non_linear", "rigid", "affine"},
+    "pearson": {"non_linear", "rigid", "affine"},
+}
 _VALID_DIRECTIONS = {"unidirectional", "bidirectional"}
 _VALID_OPTIMIZERS = {"adam", "sgd"}
 _VALID_NORMALIZE = {"percentile", "label"}
+_VALID_SCHEDULERS = {"plateau", "none"}
 
 
 def _coerce(value: str):
@@ -144,6 +180,7 @@ def _build_config(raw: dict) -> Config:
     loss = LossCfg(composite=composite, **loss_raw)
 
     training = TrainingCfg(**raw.get("training", {}))
+    scheduler = SchedulerCfg(**raw.get("scheduler", {}))
     logging = LoggingCfg(**raw.get("logging", {}))
 
     cfg = Config(
@@ -152,6 +189,7 @@ def _build_config(raw: dict) -> Config:
         preprocessing=preprocessing,
         loss=loss,
         training=training,
+        scheduler=scheduler,
         logging=logging,
     )
     _validate(cfg)
@@ -161,8 +199,18 @@ def _build_config(raw: dict) -> Config:
 def _validate(cfg: Config) -> None:
     if cfg.model.variant not in _VALID_VARIANTS:
         raise ValueError(f"model.variant must be one of {sorted(_VALID_VARIANTS)}")
+    if cfg.model.alignment not in _VALID_ALIGNMENTS:
+        raise ValueError(
+            f"model.alignment must be one of {sorted(_VALID_ALIGNMENTS)}"
+        )
     if cfg.loss.type not in _VALID_LOSSES:
         raise ValueError(f"loss.type must be one of {sorted(_VALID_LOSSES)}")
+    allowed_alignments = _LOSS_TO_ALIGNMENTS[cfg.loss.type]
+    if cfg.model.alignment not in allowed_alignments:
+        raise ValueError(
+            f"loss.type={cfg.loss.type!r} is only compatible with alignment(s) "
+            f"{sorted(allowed_alignments)}, but model.alignment={cfg.model.alignment!r}"
+        )
     if cfg.training.pair_direction not in _VALID_DIRECTIONS:
         raise ValueError(
             f"training.pair_direction must be one of {sorted(_VALID_DIRECTIONS)}"
@@ -170,6 +218,10 @@ def _validate(cfg: Config) -> None:
     if cfg.training.optimizer not in _VALID_OPTIMIZERS:
         raise ValueError(
             f"training.optimizer must be one of {sorted(_VALID_OPTIMIZERS)}"
+        )
+    if cfg.scheduler.type not in _VALID_SCHEDULERS:
+        raise ValueError(
+            f"scheduler.type must be one of {sorted(_VALID_SCHEDULERS)}"
         )
 
     expected_channels = cfg.model.in_channels
